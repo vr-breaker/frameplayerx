@@ -105,7 +105,6 @@ struct AlsaFns {
     recover: unsafe extern "C" fn(Pcm, c_int, c_int) -> c_int,
     delay: unsafe extern "C" fn(Pcm, *mut c_long) -> c_int,
     drop_: unsafe extern "C" fn(Pcm) -> c_int,
-    prepare: unsafe extern "C" fn(Pcm) -> c_int,
     close: unsafe extern "C" fn(Pcm) -> c_int,
     strerror: unsafe extern "C" fn(c_int) -> *const c_char,
 }
@@ -130,7 +129,6 @@ impl AlsaFns {
                 recover: sym!(b"snd_pcm_recover\0"),
                 delay: sym!(b"snd_pcm_delay\0"),
                 drop_: sym!(b"snd_pcm_drop\0"),
-                prepare: sym!(b"snd_pcm_prepare\0"),
                 close: sym!(b"snd_pcm_close\0"),
                 strerror: sym!(b"snd_strerror\0"),
                 _lib: lib,
@@ -153,6 +151,10 @@ pub struct Alsa {
     pcm: Pcm,
     channels: u32,
     device: String,
+    latency_ms: u32,
+    /// Audio has been written since the device last opened, so `flush` has
+    /// something to discard.
+    started: bool,
 }
 
 // SAFETY: the PCM handle is only used from the audio thread that owns it.
@@ -161,6 +163,18 @@ unsafe impl Send for Alsa {}
 impl Alsa {
     pub fn open(device: &str, channels: u32, latency_ms: u32) -> Result<Alsa> {
         let fns = AlsaFns::load()?;
+        let pcm = Alsa::open_pcm(&fns, device, channels, latency_ms)?;
+        Ok(Alsa {
+            fns,
+            pcm,
+            channels,
+            device: device.to_string(),
+            latency_ms,
+            started: false,
+        })
+    }
+
+    fn open_pcm(fns: &AlsaFns, device: &str, channels: u32, latency_ms: u32) -> Result<Pcm> {
         let name = CString::new(device).map_err(|_| Error::Audio("bad device name".into()))?;
         let mut pcm: Pcm = std::ptr::null_mut();
         // SAFETY: valid out-pointer and NUL-terminated name.
@@ -185,17 +199,21 @@ impl Alsa {
             unsafe { (fns.close)(pcm) };
             return Err(Error::Audio(format!("configure {device}: {}", fns.err(r))));
         }
-        Ok(Alsa {
-            fns,
-            pcm,
-            channels,
-            device: device.to_string(),
-        })
+        Ok(pcm)
+    }
+
+    /// Opens the device again if a failed reopen left it closed.
+    fn ensure_open(&mut self) -> Result<()> {
+        if self.pcm.is_null() {
+            self.pcm = Alsa::open_pcm(&self.fns, &self.device, self.channels, self.latency_ms)?;
+        }
+        Ok(())
     }
 }
 
 impl Sink for Alsa {
     fn write(&mut self, interleaved: &[f32]) -> Result<()> {
+        self.ensure_open()?;
         let ch = self.channels as usize;
         let mut off = 0;
         while off < interleaved.len() {
@@ -218,9 +236,15 @@ impl Sink for Alsa {
             }
             off += n as usize * ch;
         }
+        if !interleaved.is_empty() {
+            self.started = true;
+        }
         Ok(())
     }
     fn delay(&mut self) -> f64 {
+        if self.pcm.is_null() {
+            return 0.0;
+        }
         let mut d: c_long = 0;
         // SAFETY: pcm open, valid out-pointer.
         if unsafe { (self.fns.delay)(self.pcm, &mut d) } < 0 {
@@ -229,10 +253,31 @@ impl Sink for Alsa {
         d.max(0) as f64 / super::RATE as f64
     }
     fn flush(&mut self) {
-        // SAFETY: pcm open.
+        // Nothing written since the device opened: nothing stale to discard,
+        // and closing it now would only race its own start.
+        if !self.started {
+            return;
+        }
+        if self.pcm.is_null() {
+            self.started = false;
+            return;
+        }
+        // SteamOS's "default" is the headset's own PCM. A stream that was
+        // playing and then snd_pcm_drop()ed accepts every write without ever
+        // playing it: it stays PREPARED with a delay of 0, and
+        // snd_pcm_start() then fails with EPIPE. Only a new stream discards
+        // the queued audio and plays again, so close the device and open it
+        // again. It allows only one handle at a time, so close it first; a
+        // failed open leaves it closed for `write` to retry.
+        // SAFETY: pcm is open; close it once.
         unsafe {
             (self.fns.drop_)(self.pcm);
-            (self.fns.prepare)(self.pcm);
+            (self.fns.close)(self.pcm);
+        }
+        self.pcm = std::ptr::null_mut();
+        self.started = false;
+        if let Err(e) = self.ensure_open() {
+            log::warn!("audio: {e}; opening it again on the next write");
         }
     }
     fn name(&self) -> String {
@@ -242,6 +287,9 @@ impl Sink for Alsa {
 
 impl Drop for Alsa {
     fn drop(&mut self) {
+        if self.pcm.is_null() {
+            return;
+        }
         // SAFETY: closes our handle once.
         unsafe { (self.fns.close)(self.pcm) };
     }
@@ -276,5 +324,52 @@ mod tests {
             2,
         );
         assert_eq!(s.name(), "null");
+    }
+
+    /// A real device, when `FPX_AUDIO_TEST_DEVICE` names one (on SteamOS,
+    /// `default`), keeps playing after a flush mid-playback: the headset's
+    /// PCM used to leave a stream accepting writes that never played, so
+    /// audio went silent for good after a seek.
+    #[test]
+    fn a_flushed_device_plays_again() {
+        let Ok(device) = std::env::var("FPX_AUDIO_TEST_DEVICE") else {
+            return;
+        };
+        let mut s = open(
+            &Backend::Alsa {
+                device,
+                latency_ms: 80,
+            },
+            2,
+        );
+        assert_ne!(s.name(), "null", "no audio device to test");
+        let chunk: Vec<f32> = (0..960)
+            .flat_map(|i| {
+                let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.02;
+                [v, v]
+            })
+            .collect();
+        // 0.5 s of audio, paced by the device once its buffers fill.
+        let play = |s: &mut Box<dyn Sink>| {
+            let t = Instant::now();
+            for _ in 0..25 {
+                s.write(&chunk).unwrap();
+            }
+            t.elapsed().as_secs_f64()
+        };
+        play(&mut s);
+        s.flush();
+        let played = play(&mut s);
+        assert!(
+            played > 0.25,
+            "writes after a flush took {played:.3} s: the device isn't playing"
+        );
+        // A second flush, as another seek makes, recovers too.
+        s.flush();
+        let played = play(&mut s);
+        assert!(
+            played > 0.25,
+            "writes after a second flush took {played:.3} s"
+        );
     }
 }
