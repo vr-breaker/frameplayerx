@@ -1142,6 +1142,86 @@ impl Holder {
 /// the hardware misreads has every picture flagged.
 pub(crate) const MAX_BROKEN_PICTURES: u32 = 48;
 
+/// The access unit in `data` with its parameter sets moved before the SEI
+/// units that precede the first picture, or `None` when they already come
+/// first, or when the unit carries no parameter sets in band.
+///
+/// The qcom V4L2 decoder on SteamOS ignores the first GOP when the first
+/// access unit of a session starts with an SEI unit: it produces no picture
+/// until the next IRAP, however far that is. With a 10 s GOP the player,
+/// reading 4 s ahead, never reaches that keyframe and the video stays black
+/// until a seek. Parameter sets first make it decode from the first picture.
+pub(crate) fn parameter_sets_first(data: &[u8], hevc: bool) -> Option<Vec<u8>> {
+    // Where each unit's start code begins, and its NAL unit type.
+    let mut units: Vec<(usize, u8)> = Vec::new();
+    let mut at = 0;
+    while let Some(code) = crate::nal::start_code(&data[at..]) {
+        let code = at + code;
+        // A 4-byte start code's extra zero belongs to this unit.
+        let begin = if code > 0 && data[code - 1] == 0 {
+            code - 1
+        } else {
+            code
+        };
+        let Some(&header) = data.get(code + 3) else {
+            break;
+        };
+        let kind = if hevc {
+            (header >> 1) & 0x3f
+        } else {
+            header & 0x1f
+        };
+        units.push((begin, kind));
+        at = code + 3;
+    }
+    let picture = |kind: u8| {
+        if hevc {
+            kind <= 31
+        } else {
+            (1..=5).contains(&kind)
+        }
+    };
+    let parameter_set = |kind: u8| {
+        if hevc {
+            (32..=34).contains(&kind)
+        } else {
+            matches!(kind, 7 | 8)
+        }
+    };
+    let first_picture = units.iter().position(|&(_, kind)| picture(kind))?;
+    let first_set = units[..first_picture]
+        .iter()
+        .position(|&(_, kind)| parameter_set(kind))?;
+    let sei_before = units[..first_set].iter().any(|&(_, kind)| {
+        if hevc {
+            kind == 39 || kind == 40
+        } else {
+            kind == 6
+        }
+    });
+    if !sei_before {
+        return None;
+    }
+    let bytes = |i: usize| {
+        let end = units.get(i + 1).map_or(data.len(), |&(begin, _)| begin);
+        &data[units[i].0..end]
+    };
+    let mut out = Vec::with_capacity(data.len());
+    out.extend_from_slice(&data[..units[0].0]);
+    for (i, &(_, kind)) in units[..first_picture].iter().enumerate() {
+        if parameter_set(kind) {
+            out.extend_from_slice(bytes(i));
+        }
+    }
+    for (i, &(_, kind)) in units[..first_picture].iter().enumerate() {
+        if !parameter_set(kind) {
+            out.extend_from_slice(bytes(i));
+        }
+    }
+    out.extend_from_slice(&data[units[first_picture].0..]);
+    Some(out)
+}
+
 /// The part of a packet to rotate right by `extradata.len()` so the
 /// parameter sets `hevc_mp4toannexb` copied in from the hvcC (`extradata`,
 /// Annex B) go ahead of the VPS, SPS and PPS the packet carries itself,
@@ -2010,6 +2090,10 @@ mod linux {
         av1_config_obus: Vec<u8>,
         /// Whether a packet has been queued since open or the last flush.
         sent_any_packet: bool,
+        /// Whether the first access unit had its parameter sets moved before
+        /// its SEI units ([`parameter_sets_first`]). Done once per session:
+        /// the driver only needs it at the start of a session.
+        first_au_fixed: bool,
         /// IRAP pictures with parameter sets unlike the hvcC's were seen
         /// (logged).
         in_band_parameter_sets: bool,
@@ -2340,6 +2424,7 @@ mod linux {
                 bsf,
                 av1_config_obus,
                 sent_any_packet: false,
+                first_au_fixed: false,
                 in_band_parameter_sets: false,
                 clamped_dpb: false,
                 dpb,
@@ -2670,10 +2755,13 @@ mod linux {
                 self.pixelformat == Q10C,
                 self.stream_size,
             );
+            let hevc = self.codec == Codec::Hevc;
+            let annexb = matches!(self.codec, Codec::H264 | Codec::Hevc);
             let Self {
                 bsf,
                 in_band_parameter_sets,
                 clamped_dpb,
+                first_au_fixed,
                 arm_floor,
                 pts_floor,
                 ts,
@@ -2717,6 +2805,28 @@ mod linux {
                                 "V4L2: IRAP pictures carry parameter sets unlike the hvcC's; theirs go last"
                             );
                         }
+                    }
+                }
+                if annexb && !*first_au_fixed {
+                    *first_au_fixed = true;
+                    // SAFETY: the filter's packet holds size bytes at data.
+                    let data = unsafe {
+                        let p = &*out.as_ptr();
+                        std::slice::from_raw_parts(p.data, size as usize)
+                    };
+                    if let Some(fixed) = parameter_sets_first(data, hevc) {
+                        // SAFETY: a writable packet holds size bytes at data.
+                        unsafe {
+                            crate::check(
+                                ff::av_packet_make_writable(out.as_ptr()),
+                                "packet writable",
+                            )?;
+                            let p = &*out.as_ptr();
+                            std::ptr::copy_nonoverlapping(fixed.as_ptr(), p.data, fixed.len());
+                        }
+                        log::debug!(
+                            "V4L2: moved the first access unit's parameter sets before its SEI"
+                        );
                     }
                 }
                 // SAFETY: the filter's packet holds size bytes at data.
@@ -5188,5 +5298,52 @@ mod tests {
                 "{file}: recovers on subsequent good keyframe"
             );
         }
+    }
+
+    fn annexb(units: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(unit);
+        }
+        out
+    }
+
+    #[test]
+    fn parameter_sets_go_before_a_leading_sei() {
+        // The orders real files start with: x264 writes a user-data SEI,
+        // frame packing an SEI more, then the parameter sets and the IDR.
+        let sei: &[u8] = &[0x06, 0x05, 0x02, 0xdc, 0x45, 0x80];
+        let packing: &[u8] = &[0x06, 0x2d, 0x07, 0x81, 0x81, 0x80];
+        let sps: &[u8] = &[0x67, 0x64, 0x00, 0x28];
+        let pps: &[u8] = &[0x68, 0xee, 0x3c, 0x80];
+        let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x21];
+        let before = annexb(&[sei, packing, sps, pps, idr]);
+        let after = annexb(&[sps, pps, sei, packing, idr]);
+        let fixed = parameter_sets_first(&before, false).unwrap();
+        assert_eq!(fixed, after);
+        assert_eq!(fixed.len(), before.len());
+        // Parameter sets already lead: left alone.
+        assert!(parameter_sets_first(&after, false).is_none());
+        // No SEI, or no parameter sets in band: left alone.
+        assert!(parameter_sets_first(&annexb(&[sps, pps, idr]), false).is_none());
+        assert!(parameter_sets_first(&annexb(&[sei, idr]), false).is_none());
+        // A suffix SEI comes after the picture: nothing moves.
+        assert!(parameter_sets_first(&annexb(&[sps, pps, idr, sei]), false).is_none());
+    }
+
+    #[test]
+    fn hevc_parameter_sets_go_before_a_prefix_sei() {
+        // VPS 32, SPS 33, PPS 34 and a prefix SEI 39, headers as HEVC
+        // packs the type into the first byte's top six bits.
+        let sei: &[u8] = &[39 << 1, 0x01, 0x80];
+        let vps: &[u8] = &[32 << 1, 0x01, 0x80];
+        let sps: &[u8] = &[33 << 1, 0x01, 0x80];
+        let pps: &[u8] = &[34 << 1, 0x01, 0x80];
+        let irap: &[u8] = &[19 << 1, 0x01, 0x80];
+        let before = annexb(&[sei, vps, sps, pps, irap]);
+        let after = annexb(&[vps, sps, pps, sei, irap]);
+        assert_eq!(parameter_sets_first(&before, true).unwrap(), after);
+        assert!(parameter_sets_first(&after, true).is_none());
     }
 }
