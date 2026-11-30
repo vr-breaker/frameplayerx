@@ -683,6 +683,16 @@ What the code relies on about the platform:
   stream (including 8K AV1, whose `BUF_PARTIAL` working buffer is sized as
   Q10C), lowers an over-declared 10-bit HEVC level-6.1 DPB of 6 to 5, and
   adds 10-bit picture buffers after CAPTURE `STREAMON`.
+- The decoder produces no picture from the first GOP of a session when its
+  first access unit starts with an SEI NAL; it waits for the next IRAP,
+  which a long-GOP video can put past the player's read-ahead. `fp-media`
+  moves the first access unit's in-band parameter sets ahead of its SEI
+  units, once per session, so playback still starts at its first picture.
+- The headset's `default` ALSA PCM, dropped and prepared mid-playback,
+  then accepts writes without ever playing them: `snd_pcm_delay` stays 0
+  and `snd_pcm_start` fails with `EPIPE`. A flush therefore closes the PCM
+  and opens it again (the device allows one handle at a time) when seeking
+  or pausing, rather than preparing it in place.
 - Turnip has no TP10 images, though the GPU reads TP10. A TP10 texture
   reads wrongly past 2^24 samples, so 10-bit planes are read in bands.
 - SteamOS only mounts ext4 microSD cards itself, and no USB drives;
